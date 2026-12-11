@@ -1,0 +1,13 @@
+# Count authored code, including self-checking tests and simulation dependencies.
+*.vhd linguist-language=VHDL linguist-detectable=true
+*.vhdl linguist-language=VHDL linguist-detectable=true
+*.tcl linguist-language=Tcl linguist-detectable=true
+*.xdc linguist-language=Tcl linguist-detectable=true
+# Generated vendor configuration is necessary to rebuild but not authored RTL.
+ip/** linguist-generated=true
+*.xci linguist-generated=true
+*.xpr linguist-generated=true
+# Auto-derived test source list, not manually authored Tcl.
+scripts/simulation/test_catalog.tcl linguist-generated=true
+docs/** linguist-documentation=true
+results/** linguist-documentation=true

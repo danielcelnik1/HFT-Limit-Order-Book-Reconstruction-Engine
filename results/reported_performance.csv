@@ -1,0 +1,4 @@
+revision,metric,value,unit,evidence_status
+V048R2,sustained_throughput,141555,updates_per_second,prior_reported_value_raw_capture_missing
+V049CR1,sustained_throughput,334708,updates_per_second,prior_reported_value_raw_capture_missing
+V049CR1,mean_latency_histogram_estimate,1.671,microseconds,prior_reported_value_raw_capture_missing

@@ -1,0 +1,456 @@
+-- SPDX-License-Identifier: MIT
+-- Single-clock v0.4.2 real Ethernet/IPv4/UDP/MoldUDP64/ITCH-to-order-index bridge.
+-- The complete RX MAC stream is in the J10B RX clock domain; no added CDC.
+-- Deliberately one packet buffer: any new frame before prior commit fails CLOSED.
+-- No snapshot recovery, price-level aggregation, or backpressure to the TEMAC.
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity hft_v042_feed_book is
+  generic (
+    G_MAX_FRAME_BYTES : positive := 1536;
+    G_UDP_PORT        : natural := 26477;
+    G_BUCKET_BITS     : positive := 10;
+    G_RECORD_BITS     : positive := 10
+  );
+  port (
+    clk, rst : in std_logic;
+    rx_tdata : in std_logic_vector(7 downto 0);
+    rx_tvalid, rx_tlast, rx_tuser : in std_logic;
+    feed_ready, feed_fatal : out std_logic;
+    fatal_reason : out std_logic_vector(3 downto 0);
+    packets_seen, packets_accepted, packets_ignored : out std_logic_vector(31 downto 0);
+    itch_messages, commands_issued, next_sequence_low : out std_logic_vector(31 downto 0);
+    last_order_id_low : out std_logic_vector(31 downto 0);
+    last_itch_type : out std_logic_vector(7 downto 0);
+    active_orders, completed_ops, rejected_ops, collisions, reused_slots : out std_logic_vector(31 downto 0)
+  );
+end entity;
+
+architecture rtl of hft_v042_feed_book is
+  type t_bytes is array (0 to G_MAX_FRAME_BYTES-1) of std_logic_vector(7 downto 0);
+  signal frame_ram : t_bytes;
+  attribute ram_style : string;
+  attribute ram_style of frame_ram : signal is "distributed";
+
+  type t_state is (S_IDLE, S_CAPTURE, S_HEADER, S_UDP_SUM, S_MOLD,
+    S_LENGTH_HI, S_LENGTH_LO, S_ITCH, S_CHECK_MSG,
+    S_ISSUE, S_RESPONSE, S_NEXT, S_POISON);
+  signal state : t_state := S_IDLE;
+  signal frame_len : natural range 0 to G_MAX_FRAME_BYTES := 0;
+  signal pos : natural range 0 to G_MAX_FRAME_BYTES := 0;
+  signal byte_idx : natural range 0 to G_MAX_FRAME_BYTES := 0;
+  signal payload_end : natural range 0 to G_MAX_FRAME_BYTES := 0;
+  signal msg_len : natural range 0 to G_MAX_FRAME_BYTES := 0;
+  signal msg_count_left : natural range 0 to 65535 := 0;
+  signal first_session : std_logic := '0';
+  signal session_q : std_logic_vector(79 downto 0) := (others => '0');
+  signal seq_expected_q : unsigned(63 downto 0) := to_unsigned(1, 64);
+  signal fatal_q : std_logic := '0';
+  signal reason_q : std_logic_vector(3 downto 0) := (others => '0');
+  signal seen_q, accepted_q, ignored_q, messages_q, issued_q : unsigned(31 downto 0) := (others => '0');
+  signal order_id_q, new_id_q : std_logic_vector(63 downto 0) := (others => '0');
+  signal stock_q : std_logic_vector(15 downto 0) := (others => '0');
+  signal qty_q, price_q : std_logic_vector(31 downto 0) := (others => '0');
+  signal side_q : std_logic := '0';
+  signal type_q : std_logic_vector(7 downto 0) := (others => '0');
+  signal last_id_q : std_logic_vector(31 downto 0) := (others => '0');
+  signal last_type_q : std_logic_vector(7 downto 0) := (others => '0');
+  signal idx_rst, idx_init, idx_ready, idx_rsp_valid, idx_cmd_valid : std_logic;
+  signal idx_rsp_status : std_logic_vector(2 downto 0);
+  signal idx_active, idx_completed, idx_rejected, idx_collisions, idx_reused : std_logic_vector(31 downto 0);
+
+  function expected_length(t : std_logic_vector(7 downto 0)) return natural is
+  begin
+    case t is
+      when x"41" => return 36; -- A
+      when x"46" => return 40; -- F
+      when x"45" => return 31; -- E
+      when x"43" => return 36; -- C
+      when x"58" => return 23; -- X
+      when x"44" => return 19; -- D
+      when x"55" => return 35; -- U
+      when others => return 0;
+    end case;
+  end function;
+  function opcode(t : std_logic_vector(7 downto 0)) return std_logic_vector is
+  begin
+    case t is
+      when x"41" => return "000";
+      when x"46" => return "001";
+      when x"45" => return "010";
+      when x"43" => return "011";
+      when x"58" => return "100";
+      when x"44" => return "101";
+      when x"55" => return "110";
+      when others => return "111";
+    end case;
+  end function;
+  function fold_sum(s : natural) return natural is
+    variable x : natural := s;
+  begin
+    for i in 0 to 3 loop
+      x := (x mod 65536) + (x / 65536);
+    end loop;
+    return x;
+  end function;
+begin
+  assert G_MAX_FRAME_BYTES >= 128 and G_MAX_FRAME_BYTES <= 4096
+    report "G_MAX_FRAME_BYTES out of supported range" severity failure;
+  assert G_UDP_PORT <= 65535 report "UDP destination port invalid" severity failure;
+  feed_fatal <= fatal_q;
+  fatal_reason <= reason_q;
+  feed_ready <= idx_init and not fatal_q;
+  packets_seen <= std_logic_vector(seen_q);
+  packets_accepted <= std_logic_vector(accepted_q);
+  packets_ignored <= std_logic_vector(ignored_q);
+  itch_messages <= std_logic_vector(messages_q);
+  commands_issued <= std_logic_vector(issued_q);
+  next_sequence_low <= std_logic_vector(seq_expected_q(31 downto 0));
+  last_order_id_low <= last_id_q;
+  last_itch_type <= last_type_q;
+  active_orders <= idx_active;
+  completed_ops <= idx_completed;
+  rejected_ops <= idx_rejected;
+  collisions <= idx_collisions;
+  reused_slots <= idx_reused;
+
+  idx_rst <= rst or fatal_q;
+  idx_cmd_valid <= '1' when state = S_ISSUE else '0';
+  u_idx : entity work.hft_v040_order_index
+    generic map(G_BUCKET_BITS => G_BUCKET_BITS, G_RECORD_BITS => G_RECORD_BITS)
+    port map(clk => clk, rst => idx_rst, init_done => idx_init,
+      cmd_valid => idx_cmd_valid,
+      cmd_ready => idx_ready,
+      cmd_opcode => opcode(type_q), cmd_order_id => order_id_q,
+      cmd_new_id => new_id_q, cmd_symbol => stock_q,
+      cmd_side => side_q, cmd_price => price_q, cmd_qty => qty_q,
+      rsp_valid => idx_rsp_valid, rsp_ready => '1', rsp_status => idx_rsp_status,
+      rsp_slot => open, rsp_symbol => open, rsp_side => open,
+      rsp_old_price => open, rsp_old_qty => open,
+      rsp_new_price => open, rsp_new_qty => open,
+      active_orders => idx_active, completed_ops => idx_completed,
+      rejected_ops => idx_rejected, key_collisions => idx_collisions,
+      reused_slots => idx_reused);
+
+  process(clk)
+    variable b : std_logic_vector(7 downto 0);
+    variable n : natural;
+    variable eth_type : natural range 0 to 65535 := 0;
+    variable ip_length : natural range 0 to 65535 := 0;
+    variable ip_sum : natural := 0;
+    variable ip_prev : std_logic_vector(7 downto 0) := (others => '0');
+    variable ip_ok : boolean := true;
+    variable udp_port : natural range 0 to 65535 := 0;
+    variable udp_length : natural range 0 to 65535 := 0;
+    variable udp_ck : natural range 0 to 65535 := 0;
+    variable pseudo_sum : natural := 0;
+    variable udp_sum : natural := 0;
+    variable udp_prev : std_logic_vector(7 downto 0) := (others => '0');
+    variable mold_session : std_logic_vector(79 downto 0) := (others => '0');
+    variable mold_seq : unsigned(63 downto 0) := (others => '0');
+    variable mold_count : natural range 0 to 65535 := 0;
+    variable len_hi : natural := 0;
+  begin
+    if rising_edge(clk) then
+      if rst = '1' then
+        state <= S_IDLE; frame_len <= 0; pos <= 0;
+        byte_idx <= 0; payload_end <= 0; msg_len <= 0; msg_count_left <= 0;
+        first_session <= '0'; session_q <= (others => '0');
+        seq_expected_q <= to_unsigned(1, 64);
+        fatal_q <= '0'; reason_q <= (others => '0');
+        seen_q <= (others => '0'); accepted_q <= (others => '0');
+        ignored_q <= (others => '0'); messages_q <= (others => '0');
+        issued_q <= (others => '0');
+        last_id_q <= (others => '0'); last_type_q <= (others => '0');
+        order_id_q <= (others => '0'); new_id_q <= (others => '0');
+        stock_q <= (others => '0'); side_q <= '0';
+        qty_q <= (others => '0'); price_q <= (others => '0'); type_q <= (others => '0');
+        eth_type := 0; ip_length := 0; ip_sum := 0; ip_ok := true;
+        udp_port := 0; udp_length := 0; udp_ck := 0; pseudo_sum := 0; udp_sum := 0;
+      elsif fatal_q = '1' then
+        state <= S_POISON;
+      elsif rx_tvalid = '1' and state /= S_IDLE and state /= S_CAPTURE then
+        -- MAC RX has no TREADY: cannot silently discard a packet while busy.
+        fatal_q <= '1'; reason_q <= x"8"; state <= S_POISON;
+      else
+        case state is
+          when S_IDLE =>
+            if rx_tvalid = '1' then
+              seen_q <= seen_q + 1;
+              if rx_tuser = '1' or rx_tlast = '1' then
+                fatal_q <= '1'; reason_q <= x"1"; state <= S_POISON;
+              else
+                frame_ram(0) <= rx_tdata;
+                frame_len <= 1;
+                state <= S_CAPTURE;
+              end if;
+            end if;
+
+          when S_CAPTURE =>
+            if rx_tvalid = '1' then
+              if rx_tuser = '1' or frame_len >= G_MAX_FRAME_BYTES then
+                fatal_q <= '1'; reason_q <= x"1"; state <= S_POISON;
+              else
+                frame_ram(frame_len) <= rx_tdata;
+                if rx_tlast = '1' then
+                  if frame_len + 1 < 62 then
+                    fatal_q <= '1'; reason_q <= x"1"; state <= S_POISON;
+                  else
+                    frame_len <= frame_len + 1;
+                    pos <= 0;
+                    eth_type := 0; ip_length := 0; ip_sum := 0; ip_ok := true;
+                    udp_port := 0; udp_length := 0; udp_ck := 0;
+                    pseudo_sum := 0; udp_sum := 0;
+                    state <= S_HEADER;
+                  end if;
+                else
+                  frame_len <= frame_len + 1;
+                end if;
+              end if;
+            end if;
+
+          when S_HEADER =>
+            b := frame_ram(pos);
+            case pos is
+              when 12 | 13 => eth_type := ((eth_type * 256) + to_integer(unsigned(b))) mod 65536;
+              when 14 => if b /= x"45" then ip_ok := false; end if;
+              when 16 | 17 => ip_length := ((ip_length * 256) + to_integer(unsigned(b))) mod 65536;
+              when 20 => if (unsigned(b) and to_unsigned(16#BF#,8)) /= to_unsigned(0,8) then ip_ok := false; end if;
+              when 21 => if b /= x"00" then ip_ok := false; end if;
+              when 23 => if b /= x"11" then ip_ok := false; end if;
+              when 36 | 37 => udp_port := ((udp_port * 256) + to_integer(unsigned(b))) mod 65536;
+              when 38 | 39 => udp_length := ((udp_length * 256) + to_integer(unsigned(b))) mod 65536;
+              when 40 | 41 => udp_ck := ((udp_ck * 256) + to_integer(unsigned(b))) mod 65536;
+              when others => null;
+            end case;
+            if pos >= 14 and pos <= 33 then
+              if ((pos - 14) mod 2) = 0 then
+                ip_prev := b;
+              else
+                ip_sum := ip_sum + to_integer(unsigned(ip_prev & b));
+              end if;
+            end if;
+            if pos >= 26 and pos <= 33 then
+              if ((pos - 26) mod 2) = 0 then
+                ip_prev := b;
+              else
+                pseudo_sum := pseudo_sum + to_integer(unsigned(ip_prev & b));
+              end if;
+            end if;
+            if pos = 41 then
+              if eth_type /= 16#0800# or udp_port /= G_UDP_PORT then
+                ignored_q <= ignored_q + 1;
+                state <= S_IDLE;
+              elsif not ip_ok or ip_length < 48 or udp_length < 28 or
+                    ip_length /= 20 + udp_length or 14 + ip_length > frame_len then
+                fatal_q <= '1'; reason_q <= x"2"; state <= S_POISON;
+              elsif fold_sum(ip_sum) /= 65535 then
+                fatal_q <= '1'; reason_q <= x"3"; state <= S_POISON;
+              else
+                payload_end <= 34 + udp_length;
+                if udp_ck = 0 then
+                  pos <= 42; mold_session := (others => '0');
+                  mold_seq := (others => '0'); mold_count := 0;
+                  state <= S_MOLD;
+                else
+                  pos <= 34;
+                  udp_sum := pseudo_sum + 17 + udp_length;
+                  state <= S_UDP_SUM;
+                end if;
+              end if;
+            else
+              pos <= pos + 1;
+            end if;
+
+          when S_UDP_SUM =>
+            b := frame_ram(pos);
+            if ((pos - 34) mod 2) = 0 then
+              udp_prev := b;
+            else
+              udp_sum := udp_sum + to_integer(unsigned(udp_prev & b));
+            end if;
+            if pos = 34 + udp_length - 1 then
+              if (udp_length mod 2) = 1 then
+                udp_sum := udp_sum + to_integer(unsigned(b & x"00"));
+              end if;
+              if fold_sum(udp_sum) /= 65535 then
+                fatal_q <= '1'; reason_q <= x"4"; state <= S_POISON;
+              else
+                pos <= 42; mold_session := (others => '0');
+                mold_seq := (others => '0'); mold_count := 0;
+                state <= S_MOLD;
+              end if;
+            else
+              pos <= pos + 1;
+            end if;
+
+          when S_MOLD =>
+            b := frame_ram(pos);
+            if pos >= 42 and pos <= 51 then
+              mold_session := mold_session(71 downto 0) & b;
+            elsif pos >= 52 and pos <= 59 then
+              mold_seq := shift_left(mold_seq, 8) or resize(unsigned(b), 64);
+            elsif pos = 60 or pos = 61 then
+              mold_count := (mold_count * 256 + to_integer(unsigned(b))) mod 65536;
+            end if;
+            if pos = 61 then
+              if mold_count = 65535 then
+                fatal_q <= '1'; reason_q <= x"A"; state <= S_POISON;
+              elsif first_session = '0' and mold_seq /= to_unsigned(1,64) then
+                fatal_q <= '1'; reason_q <= x"B"; state <= S_POISON;
+              elsif (first_session = '1' and mold_session /= session_q) or
+                    mold_seq /= seq_expected_q then
+                fatal_q <= '1'; reason_q <= x"6"; state <= S_POISON;
+              else
+                first_session <= '1';
+                session_q <= mold_session;
+                if mold_count = 0 then
+                  if payload_end /= 62 then
+                    fatal_q <= '1'; reason_q <= x"5"; state <= S_POISON;
+                  else
+                    accepted_q <= accepted_q + 1;
+                    state <= S_IDLE;
+                  end if;
+                else
+                  msg_count_left <= mold_count;
+                  pos <= 62;
+                  state <= S_LENGTH_HI;
+                end if;
+              end if;
+            else
+              pos <= pos + 1;
+            end if;
+
+          when S_LENGTH_HI =>
+            if pos >= payload_end then
+              fatal_q <= '1'; reason_q <= x"5"; state <= S_POISON;
+            else
+              len_hi := to_integer(unsigned(frame_ram(pos))) * 256;
+              pos <= pos + 1;
+              state <= S_LENGTH_LO;
+            end if;
+
+          when S_LENGTH_LO =>
+            if pos >= payload_end then
+              fatal_q <= '1'; reason_q <= x"5"; state <= S_POISON;
+            else
+              n := len_hi + to_integer(unsigned(frame_ram(pos)));
+              if n = 0 or n > 512 or pos + 1 + n > payload_end then
+                fatal_q <= '1'; reason_q <= x"7"; state <= S_POISON;
+              else
+                msg_len <= n;
+                byte_idx <= 0;
+                pos <= pos + 1;
+                order_id_q <= (others => '0'); new_id_q <= (others => '0');
+                stock_q <= (others => '0'); qty_q <= (others => '0');
+                price_q <= (others => '0'); side_q <= '0';
+                type_q <= (others => '0');
+                state <= S_ITCH;
+              end if;
+            end if;
+
+          when S_ITCH =>
+            b := frame_ram(pos);
+            if byte_idx = 0 then
+              type_q <= b;
+              n := expected_length(b);
+              if n /= 0 and n /= msg_len then
+                fatal_q <= '1'; reason_q <= x"7"; state <= S_POISON;
+              end if;
+            elsif byte_idx = 1 or byte_idx = 2 then
+              stock_q <= stock_q(7 downto 0) & b;
+            end if;
+            if byte_idx >= 11 and byte_idx <= 18 then
+              order_id_q <= order_id_q(55 downto 0) & b;
+            end if;
+            if type_q = x"55" and byte_idx >= 19 and byte_idx <= 26 then
+              new_id_q <= new_id_q(55 downto 0) & b;
+            end if;
+            if (type_q = x"41" or type_q = x"46") then
+              if byte_idx = 19 then
+                if b = x"53" then side_q <= '1';
+                elsif b = x"42" then side_q <= '0';
+                else fatal_q <= '1'; reason_q <= x"7"; state <= S_POISON;
+                end if;
+              elsif byte_idx >= 20 and byte_idx <= 23 then
+                qty_q <= qty_q(23 downto 0) & b;
+              elsif byte_idx >= 32 and byte_idx <= 35 then
+                price_q <= price_q(23 downto 0) & b;
+              end if;
+            elsif (type_q = x"45" or type_q = x"43" or type_q = x"58") then
+              if byte_idx >= 19 and byte_idx <= 22 then
+                qty_q <= qty_q(23 downto 0) & b;
+              end if;
+              if type_q = x"43" and byte_idx >= 32 and byte_idx <= 35 then
+                price_q <= price_q(23 downto 0) & b;
+              end if;
+            elsif type_q = x"55" then
+              if byte_idx >= 27 and byte_idx <= 30 then
+                qty_q <= qty_q(23 downto 0) & b;
+              elsif byte_idx >= 31 and byte_idx <= 34 then
+                price_q <= price_q(23 downto 0) & b;
+              end if;
+            end if;
+            pos <= pos + 1;
+            if byte_idx = msg_len - 1 then
+              state <= S_CHECK_MSG;
+            else
+              byte_idx <= byte_idx + 1;
+            end if;
+
+          when S_CHECK_MSG =>
+            if expected_length(type_q) = 0 then
+              state <= S_NEXT;
+            elsif ((type_q = x"41" or type_q = x"46" or type_q = x"55") and
+                    (qty_q = x"00000000" or price_q = x"00000000")) or
+                  ((type_q = x"45" or type_q = x"43" or type_q = x"58") and
+                    qty_q = x"00000000") then
+              fatal_q <= '1'; reason_q <= x"7"; state <= S_POISON;
+            else
+              state <= S_ISSUE;
+            end if;
+
+          when S_ISSUE =>
+            if idx_ready = '1' then
+              issued_q <= issued_q + 1;
+              last_id_q <= order_id_q(31 downto 0);
+              last_type_q <= type_q;
+              state <= S_RESPONSE;
+            end if;
+
+          when S_RESPONSE =>
+            if idx_rsp_valid = '1' then
+              if idx_rsp_status /= "000" then
+                fatal_q <= '1'; reason_q <= x"9"; state <= S_POISON;
+              else
+                state <= S_NEXT;
+              end if;
+            end if;
+
+          when S_NEXT =>
+            if seq_expected_q = (seq_expected_q'range => '1') then
+              fatal_q <= '1'; reason_q <= x"6"; state <= S_POISON;
+            else
+              seq_expected_q <= seq_expected_q + 1;
+              messages_q <= messages_q + 1;
+              if msg_count_left = 1 then
+                if pos /= payload_end then
+                  fatal_q <= '1'; reason_q <= x"5"; state <= S_POISON;
+                else
+                  accepted_q <= accepted_q + 1;
+                  state <= S_IDLE;
+                end if;
+              else
+                msg_count_left <= msg_count_left - 1;
+                state <= S_LENGTH_HI;
+              end if;
+            end if;
+
+          when S_POISON => null;
+        end case;
+      end if;
+    end if;
+  end process;
+end architecture;

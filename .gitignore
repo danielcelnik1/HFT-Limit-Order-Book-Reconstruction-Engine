@@ -1,0 +1,25 @@
+# Vivado work products
+/build/
+.Xil/
+*.cache/
+*.runs/
+*.gen/
+*.sim/
+*.hw/
+*.ip_user_files/
+xsim.dir/
+*.bit
+*.ltx
+*.dcp
+*.wdb
+*.jou
+*.log
+*.str
+*.bak
+*.backup
+*.zip
+# OS artifacts
+.DS_Store
+Thumbs.db
+# Generated benchmark flags
+*.flag
